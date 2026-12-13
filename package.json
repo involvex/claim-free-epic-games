@@ -1,0 +1,33 @@
+{
+  "name": "claim-free-epic-games",
+  "module": "src/index.ts",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "claim-free-epic-games": "src/index.ts"
+  },
+  "scripts": {
+    "build:exe": "bun compile ./src/index.ts --outfile dist/claim-epicgames.exe --asset node_modules/patchright-core/lib --aot-allow-code-from-disk --external vite --external kerberos --external chromium-bidi --external electron --external bufferutil",
+    "start": "bun run src/index.ts",
+    "dev": "bun run --watch src/index.ts",
+    "typecheck": "bun check"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  },
+  "dependencies": {
+    "@types/node": "^26.6.12",
+    "chalk": "5.4.1",
+    "cross-env": "^10.1.0",
+    "dotenv": "16.5.0",
+    "enquirer": "2.4.1",
+    "fs": "^0.0.1-security",
+    "lowdb": "7.0.1",
+    "otplib": "12.0.1",
+    "patchright": "^1.66.0",
+    "path": "^0.12.7"
+  }
+}
