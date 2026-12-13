@@ -1,6 +1,6 @@
 import path from "node:path";
 import * as dotenv from "dotenv";
-import { dataDir, projectRoot } from "./util";
+import { dataDir, projectRoot } from "./paths";
 
 dotenv.config({ path: path.resolve(projectRoot, "data", "config.env") });
 dotenv.config({ path: path.resolve(projectRoot, ".env") }); // loads env vars from file - will not set vars that are already set

@@ -1,24 +1,12 @@
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { JSONFilePreset } from "lowdb/node";
 import Enquirer from "enquirer";
 import type { Page } from "patchright";
 import { cfg } from "./config.js";
+import { dataDir } from "./paths";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-/** True when running inside a `bun compile` executable (virtual FS is read-only). */
-const isCompiledExe =
-  /[~]BUN[/\\]/i.test(__dirname) || /[/\\]\$bunfs[/\\]/i.test(__dirname);
-
-/** Writable project root: cwd for compiled exe, otherwise repo root next to `src/`. */
-export const projectRoot = isCompiledExe
-  ? process.cwd()
-  : path.resolve(__dirname, "..");
-
-export const dataDir = (s: string) => path.resolve(projectRoot, "data", s);
+export { dataDir, projectRoot } from "./paths";
 
 /** Returns null if first argument is `'0'` (screenshots disabled). */
 export const resolve = (...a: string[]): string | null =>
