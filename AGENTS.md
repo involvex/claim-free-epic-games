@@ -18,7 +18,8 @@
 ## Conventions
 
 - Use **Patchright** + system Chrome (`channel: "chrome"`), not vanilla Playwright
-- Keep Epic runs **headed** (`headless: false`) — headless is Cloudflare-detected
+- Keep Epic runs **headed** (`SHOW=1`) for Cloudflare — headless is often blocked
+- `SHOW=0` uses bundled Chromium, not `channel: "chrome"` (system Chrome headless exits 21 on `data/browser`)
 - Do not set a custom `userAgent` or `addInitScript` stealth evasions
 
 ## Gotchas

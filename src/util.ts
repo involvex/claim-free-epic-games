@@ -29,40 +29,63 @@ export const filenamify = (s: string) =>
 
 type Closeable = { close: () => Promise<unknown> };
 
-export const handleSIGINT = (context: Closeable | null = null) =>
+let sigintCloseTarget: Closeable | null = null;
+let sigintHandlerInstalled = false;
+
+/** Registers SIGINT once; pass a new context on relaunch to close the active browser. */
+export const handleSIGINT = (context: Closeable | null = null) => {
+  sigintCloseTarget = context;
+  if (sigintHandlerInstalled) return;
+  sigintHandlerInstalled = true;
   process.on("SIGINT", async () => {
     console.error("\nInterrupted by SIGINT. Exit!");
     process.exitCode = 130;
-    if (context) await context.close();
+    if (sigintCloseTarget) await sigintCloseTarget.close();
   });
+};
+
+/** Headed: system Chrome (Patchright). Headless: bundled Chromium — Chrome channel exits 21 on this profile (Windows). */
+export const persistentContextOptions = (
+  overrides: Record<string, unknown> = {},
+) => ({
+  ...(cfg.headless ? {} : { channel: "chrome" as const }),
+  headless: cfg.headless,
+  viewport: { width: cfg.width, height: cfg.height },
+  locale: "en-US",
+  handleSIGINT: false,
+  args: [
+    "--hide-crash-restore-bubble",
+    "--ignore-gpu-blocklist",
+    "--enable-unsafe-webgpu",
+  ],
+  ...overrides,
+});
 
 export const launchChromium = async (options: Record<string, unknown> = {}) => {
   const { chromium } = await import("patchright");
 
-  return chromium.launchPersistentContext(cfg.dir.browser, {
-    channel: "chrome",
-    headless: false,
-    args: [
-      "--hide-crash-restore-bubble",
-      "--ignore-gpu-blocklist",
-      "--enable-unsafe-webgpu",
-    ],
-    ...options,
-  });
+  return chromium.launchPersistentContext(
+    cfg.dir.browser,
+    persistentContextOptions(options),
+  );
 };
 
-/** Wait out Cloudflare Turnstile / interstitial before interacting with the store. */
-export const waitForCloudflare = async (
-  page: Page,
-  timeout = cfg.login_timeout,
-) => {
-  const challenge = page
+const cloudflareChallengeLocator = (page: Page) =>
+  page
     .locator(
       "#challenge-running, #cf-challenge-running, .cf-browser-verification, iframe[src*='challenges.cloudflare.com']",
     )
     .or(page.getByText("Verify you are human"))
     .or(page.getByText("Just a moment"))
     .or(page.getByText("Checking your browser"));
+
+/** Wait out Cloudflare Turnstile / interstitial before interacting with the store. */
+export const waitForCloudflare = async (
+  page: Page,
+  timeout = cfg.login_timeout,
+  interactive = !cfg.headless,
+): Promise<"ok" | "needs-interactive"> => {
+  const challenge = cloudflareChallengeLocator(page);
   const storeReady = page.locator("egs-navigation");
 
   const seen = await Promise.race([
@@ -77,7 +100,14 @@ export const waitForCloudflare = async (
       .catch(() => null),
   ]);
 
-  if (seen !== "challenge" && (await challenge.count()) === 0) return;
+  if (seen !== "challenge" && (await challenge.count()) === 0) return "ok";
+
+  if (!interactive) {
+    console.warn(
+      "Cloudflare challenge in headless mode — reopening headed system Chrome so you can solve it…",
+    );
+    return "needs-interactive";
+  }
 
   console.warn(
     "Cloudflare challenge detected. Solve it in the browser window; waiting up to",
@@ -90,6 +120,7 @@ export const waitForCloudflare = async (
   await storeReady.waitFor({ state: "attached", timeout });
   await page.waitForTimeout(1500);
   console.log("Cloudflare challenge cleared.");
+  return "ok";
 };
 
 const enquirer = new Enquirer();

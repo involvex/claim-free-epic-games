@@ -15,6 +15,8 @@ export const cfg = {
   interactive: process.env.INTERACTIVE == "1", // confirm to claim, default skip
   show: process.env.SHOW == "1", // run non-headless
   get headless() {
+    if (process.env.SHOW === "0") return true;
+    if (process.env.SHOW === "1") return false;
     return !this.debug && !this.show;
   },
   width: Number(process.env.WIDTH) || 1920, // width of the opened browser

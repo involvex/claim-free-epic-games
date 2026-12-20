@@ -1,4 +1,10 @@
-import { chromium, type Page, type Request, type Response } from "patchright";
+import {
+  chromium,
+  type BrowserContext,
+  type Page,
+  type Request,
+  type Response,
+} from "patchright";
 import { authenticator } from "otplib";
 import chalk from "chalk";
 import path from "path";
@@ -13,6 +19,7 @@ import {
   html_game_list,
   handleSIGINT,
   waitForCloudflare,
+  persistentContextOptions,
 } from "./util";
 import { cfg } from "./config";
 
@@ -27,6 +34,9 @@ const BUY_BUTTON_SELECTOR =
   'button[data-testid="purchase-cta-button"], button[class*="_sidebarBuyButton"]';
 const CHECKOUT_IFRAME_SELECTOR =
   'iframe[title="Checkout"], iframe[src*="checkout"], #webPurchaseContainer iframe';
+const AGE_GATE_CONTINUE_SELECTOR = 'button:has-text("Continue")';
+const AGE_GATE_TEXT =
+  /mature content|provide your date of birth|recommended only for ages/i;
 
 type GameRecord = {
   title?: string;
@@ -46,24 +56,28 @@ if (cfg.time) console.time("startup");
 // Patchright + real Chrome avoids Playwright CDP leaks that make Cloudflare
 // reset the page after you solve the captcha. Do not set a custom userAgent
 // or addInitScript stealth — both get detected.
-const context = await chromium.launchPersistentContext(cfg.dir.browser, {
-  channel: "chrome",
-  headless: false,
-  viewport: { width: cfg.width, height: cfg.height },
-  locale: "en-US",
-  recordVideo: cfg.record
-    ? { dir: "data/record/", size: { width: cfg.width, height: cfg.height } }
-    : undefined,
-  recordHar: cfg.record
-    ? { path: `data/record/eg-${filenamify(datetime())}.har` }
-    : undefined,
-  handleSIGINT: false,
-  args: [
-    "--hide-crash-restore-bubble",
-    "--ignore-gpu-blocklist",
-    "--enable-unsafe-webgpu",
-  ],
-});
+const epicPersistentOptions = (overrides: Record<string, unknown> = {}) =>
+  persistentContextOptions({
+    recordVideo: cfg.record
+      ? { dir: "data/record/", size: { width: cfg.width, height: cfg.height } }
+      : undefined,
+    recordHar: cfg.record
+      ? { path: `data/record/eg-${filenamify(datetime())}.har` }
+      : undefined,
+    ...overrides,
+  });
+
+if (cfg.headless) {
+  const debugNote = cfg.debug ? " (DEBUG=1 verbose logging still on.)" : "";
+  console.warn(
+    `Running headless (SHOW=0) with bundled Chromium — not system Chrome.${debugNote} Cloudflare opens system Chrome automatically if needed.`,
+  );
+}
+
+let context: BrowserContext = await chromium.launchPersistentContext(
+  cfg.dir.browser,
+  epicPersistentOptions(),
+);
 
 if (cfg.debug) console.log(chromium.executablePath());
 
@@ -71,8 +85,125 @@ handleSIGINT(context);
 
 if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
 
+let cloudflareInteractive = !cfg.headless;
+
+const addEpicCookies = async () =>
+  context.addCookies([
+    {
+      name: "OptanonAlertBoxClosed",
+      value: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString(),
+      domain: ".epicgames.com",
+      path: "/",
+    },
+    {
+      name: "HasAcceptedAgeGates",
+      value: "USK:9007199254740991,general:18,EPIC SUGGESTED RATING:18",
+      domain: "store.epicgames.com",
+      path: "/",
+    },
+  ]);
+
 const existing = context.pages()[0];
-const page: Page = existing ?? (await context.newPage());
+let page: Page = existing ?? (await context.newPage());
+
+const acceptAgeGate = async () => {
+  const continueButton = page.locator(AGE_GATE_CONTINUE_SELECTOR).first();
+  const hasDateOfBirthGate =
+    (await page.locator('[data-testid="AgeSelect"]').count()) > 0;
+  const hasAgeGateText = (await page.getByText(AGE_GATE_TEXT).count()) > 0;
+  const hasContinueButton = (await continueButton.count()) > 0;
+
+  if (!hasContinueButton || (!hasDateOfBirthGate && !hasAgeGateText)) {
+    return false;
+  }
+
+  console.log("  Age verification detected; continuing past age gate.");
+  if (hasDateOfBirthGate) {
+    await page.locator("#month_toggle").click();
+    await page.locator('#month_menu li:has-text("01")').click();
+    await page.locator("#day_toggle").click();
+    await page.locator('#day_menu li:has-text("01")').click();
+    await page.locator("#year_toggle").click();
+    await page.locator('#year_menu li:has-text("1987")').click();
+  }
+
+  await continueButton.click({ delay: 111 });
+  await page
+    .locator(BUY_BUTTON_SELECTOR)
+    .first()
+    .waitFor({ state: "attached", timeout: cfg.timeout })
+    .catch(() => {});
+  return true;
+};
+
+const waitForBuyButtonReady = async () => {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await acceptAgeGate();
+    const ageGate = page
+      .locator('[data-testid="AgeSelect"]')
+      .or(page.getByText(AGE_GATE_TEXT))
+      .first();
+
+    const result = await Promise.any([
+      page
+        .waitForFunction(
+          (sel) => {
+            const btn = document.querySelector(sel);
+            const text = btn?.textContent?.trim() ?? "";
+            return /[ei]/i.test(text) && text.toLowerCase() !== "loading";
+          },
+          BUY_BUTTON_SELECTOR,
+          { timeout: cfg.timeout },
+        )
+        .then(() => "button" as const),
+      ageGate
+        .waitFor({ state: "visible", timeout: cfg.timeout })
+        .then(() => "age-gate" as const),
+    ]);
+
+    if (result === "button") return;
+  }
+
+  await page.waitForFunction(
+    (sel) => {
+      const btn = document.querySelector(sel);
+      const text = btn?.textContent?.trim() ?? "";
+      return /[ei]/i.test(text) && text.toLowerCase() !== "loading";
+    },
+    BUY_BUTTON_SELECTOR,
+    { timeout: cfg.timeout },
+  );
+};
+
+const ensureCloudflare = async () => {
+  let status = await waitForCloudflare(
+    page,
+    cfg.login_timeout,
+    cloudflareInteractive,
+  );
+  if (status !== "needs-interactive") return;
+
+  const returnUrl = page.url();
+  await context.close();
+  context = await chromium.launchPersistentContext(
+    cfg.dir.browser,
+    epicPersistentOptions({ channel: "chrome", headless: false }),
+  );
+  handleSIGINT(context);
+  if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
+  cloudflareInteractive = true;
+  page = context.pages()[0] ?? (await context.newPage());
+  await addEpicCookies();
+  await page.goto(returnUrl.includes("epicgames") ? returnUrl : URL_CLAIM, {
+    waitUntil: "domcontentloaded",
+  });
+  status = await waitForCloudflare(page, cfg.login_timeout, true);
+  if (status !== "ok") {
+    throw new Error(
+      "Cloudflare challenge still blocking after opening headed Chrome.",
+    );
+  }
+};
 
 if (cfg.debug)
   console.debug(
@@ -107,29 +238,16 @@ const notify_games: { title: string; url: string; status: string }[] = [];
 let user: string | null = null;
 
 try {
-  await context.addCookies([
-    {
-      name: "OptanonAlertBoxClosed",
-      value: new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString(),
-      domain: ".epicgames.com",
-      path: "/",
-    },
-    {
-      name: "HasAcceptedAgeGates",
-      value: "USK:9007199254740991,general:18,EPIC SUGGESTED RATING:18",
-      domain: "store.epicgames.com",
-      path: "/",
-    },
-  ]);
+  await addEpicCookies();
 
   await page.goto(URL_CLAIM, { waitUntil: "domcontentloaded" });
-  await waitForCloudflare(page);
+  await ensureCloudflare();
 
   if (cfg.time) console.timeEnd("startup");
   if (cfg.time) console.time("login");
 
   page
-    .locator('button:has-text("Continue")')
+    .locator(AGE_GATE_CONTINUE_SELECTOR)
     .click()
     .catch(() => {});
 
@@ -146,7 +264,7 @@ try {
     if (!cfg.debug) context.setDefaultTimeout(cfg.login_timeout);
     console.info(`Login timeout is ${cfg.login_timeout / 1000} seconds!`);
     await page.goto(URL_LOGIN, { waitUntil: "domcontentloaded" });
-    await waitForCloudflare(page);
+    await ensureCloudflare();
     if (cfg.eg_email && cfg.eg_password)
       console.info("Using email and password from environment.");
     else
@@ -218,7 +336,7 @@ try {
         .catch(() => {});
     }
     await page.waitForURL(URL_CLAIM);
-    await waitForCloudflare(page);
+    await ensureCloudflare();
     if (!cfg.debug) context.setDefaultTimeout(cfg.timeout);
   }
   user = await page.locator("egs-navigation").getAttribute("displayname");
@@ -248,36 +366,13 @@ try {
   for (const url of urls) {
     if (cfg.time) console.time("claim game");
     await page.goto(url);
-    await waitForCloudflare(page);
+    await ensureCloudflare();
 
     // Wait until CTA has real text (not empty / "Loading"). Old chained
     // :has-text("e") locators raced auth redirects and timed out.
-    await page.waitForFunction((sel) => {
-      const btn = document.querySelector(sel);
-      const text = btn?.textContent?.trim() ?? "";
-      return /[ei]/i.test(text) && text.toLowerCase() !== "loading";
-    }, BUY_BUTTON_SELECTOR);
+    await waitForBuyButtonReady();
     const purchaseBtn = page.locator(BUY_BUTTON_SELECTOR).first();
     const btnText = (await purchaseBtn.innerText()).toLowerCase();
-
-    if ((await page.locator('button:has-text("Continue")').count()) > 0) {
-      console.log(
-        "  This game contains mature content recommended only for ages 18+",
-      );
-      if (await page.locator('[data-testid="AgeSelect"]').count()) {
-        console.error(
-          '  Got "To continue, please provide your date of birth" - This shouldn\'t happen due to cookie set above. Please report to https://github.com/vogler/free-games-claimer/issues/275',
-        );
-        await page.locator("#month_toggle").click();
-        await page.locator('#month_menu li:has-text("01")').click();
-        await page.locator("#day_toggle").click();
-        await page.locator('#day_menu li:has-text("01")').click();
-        await page.locator("#year_toggle").click();
-        await page.locator('#year_menu li:has-text("1987")').click();
-      }
-      await page.click('button:has-text("Continue")', { delay: 111 });
-      await page.waitForTimeout(2000);
-    }
 
     let title: string;
     let bundle_includes: string[] | undefined;
@@ -336,18 +431,21 @@ try {
       console.log("  Not in library yet! Click", btnText);
       await purchaseBtn.click({ delay: 11 });
 
-      page.click('button:has-text("Continue")').catch(() => {});
+      acceptAgeGate().catch(() => {});
       page.click('button:has-text("Yes, buy now")').catch(() => {});
 
       page
         .locator(':has-text("end user license agreement")')
-        .waitFor()
+        .first()
+        .waitFor({ state: "visible", timeout: 8000 })
         .then(async () => {
           console.log("  Accept End User License Agreement (only needed once)");
           await page.locator("input#agree").check();
           await page.locator('button:has-text("Accept")').click();
         })
-        .catch(() => {});
+        .catch(() => {
+          if (cfg.debug) console.debug("  No EULA prompt (skipped).");
+        });
 
       await page.waitForSelector(CHECKOUT_IFRAME_SELECTOR);
       const iframe = page.frameLocator(CHECKOUT_IFRAME_SELECTOR);
